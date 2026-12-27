@@ -28,7 +28,7 @@ var Contas = (function () {
   function dataBr(s) { return valida(s) ? s.slice(8) + "/" + s.slice(5, 7) + "/" + s.slice(0, 4) : ""; }
   function curta(s) { return valida(s) ? s.slice(8) + "/" + s.slice(5, 7) : ""; }
   function maisMes(data, n) { var a = parseInt(data.slice(0, 4), 10), m = parseInt(data.slice(5, 7), 10) - 1 + n, d = parseInt(data.slice(8), 10), y = a + Math.floor(m / 12), mm = ((m % 12) + 12) % 12, ult = new Date(y, mm + 1, 0).getDate(); return y + "-" + pad(mm + 1) + "-" + pad(Math.min(d, ult)); }
-  function num(v) { var t = String(v == null ? "" : v).trim(); if (t.indexOf(",") >= 0) t = t.replace(/\./g, "").replace(",", "."); var n = parseFloat(t); return isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : 0; }
+  function num(v) { var t = String(v == null ? "" : v).trim(); if (t.indexOf(",") >= 0) t = t.replace(/\./g, "").replace(",", "."); else if (/^[1-9]\d{0,2}(\.\d{3})+$/.test(t)) t = t.replace(/\./g, ""); var n = parseFloat(t); return isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : 0; }
   function numS(v) { var t = String(v == null ? "" : v).trim(), neg = /^-/.test(t); return (neg ? -1 : 1) * num(neg ? t.slice(1) : t); }
   function r2(v) { return Math.round(v * 100) / 100; }
   function rs(v) { return (v < 0 ? "−" : "") + "R$ " + Math.abs(r2(v)).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
