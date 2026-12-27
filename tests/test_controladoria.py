@@ -1,0 +1,101 @@
+import subprocess, time, json, sys, os, urllib.request
+from playwright.sync_api import sync_playwright
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WEB, API = 8960, 8961
+procs = [subprocess.Popen([sys.executable, "-m", "http.server", str(WEB), "--bind", "127.0.0.1"], cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
+         subprocess.Popen([sys.executable, os.path.join(ROOT, "tests/mock_supabase.py"), str(API)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)]
+time.sleep(1.2)
+URL = f"http://127.0.0.1:{WEB}/index.html"
+errs, falhas = [], []
+def ok(c, m):
+    print(("OK   " if c else "FALHA ") + m)
+    if not c: falhas.append(m)
+def api(p): return json.load(urllib.request.urlopen(f"http://127.0.0.1:{API}{p}"))
+def abrir(ctx):
+    pg = ctx.new_page(); pg.set_default_timeout(6000); pg.on("pageerror", lambda e: errs.append(str(e)))
+    pg.on("console", lambda m: errs.append(m.text) if m.type == "error" and "Failed to load resource" not in m.text else None)
+    pg.on("dialog", lambda d: d.accept("10000") if d.type == "prompt" else d.accept()); pg.clock.install(time="2026-12-26T12:00:00"); pg.goto(URL); pg.wait_for_selector("#app *"); return pg
+def cfg(ctx): ctx.route("**/js/config.js", lambda r: r.fulfill(content_type="application/javascript", body='window.AGRO_CONFIG={url:"http://127.0.0.1:%d",anon:"anon-key"};' % API))
+def txt(pg): return pg.inner_text("#app")
+def lanc(pg, tipo, desc, valor, venc, parc="1", cat=None, centro=None, contra="", pago=None):
+    pg.click("#abas [data-tab=lancamentos]"); pg.click("[data-novo]")
+    if pg.query_selector("[data-tipo]"): pg.click(f"[data-tipo={tipo}]")
+    pg.fill("#l-desc", desc); pg.fill("#l-valor", valor); pg.fill("#l-venc", venc)
+    if pg.query_selector("#l-parc"): pg.fill("#l-parc", parc)
+    if cat: pg.select_option("#l-cat", cat)
+    if centro: pg.select_option("#l-centro", centro)
+    if contra: pg.fill("#l-contra", contra)
+    if pago and pg.query_selector("#l-pago"): pg.check("#l-pago"); pg.fill("#l-pagoem", pago)
+    pg.click("[data-salvar]")
+def sync_ok(pg): pg.wait_for_function("document.querySelector('#sync').textContent==='Sincronizado'", timeout=8000)
+
+with sync_playwright() as p:
+    b = p.chromium.launch()
+    ctx = b.new_context(viewport={"width": 390, "height": 844}); pg = abrir(ctx)
+    ok("Lance a primeira conta" in txt(pg) and pg.is_hidden("#sync"), "local: tela vazia e sem chip")
+    pg.click("#abas [data-tab=lancamentos]"); pg.click("[data-novo]"); pg.click("[data-salvar]"); ok("descrição" in pg.inner_text("#erro"), "sem descrição é barrado")
+    pg.fill("#l-desc", "Adubo"); pg.click("[data-salvar]"); ok("valor" in pg.inner_text("#erro"), "sem valor é barrado")
+    pg.fill("#l-valor", "0"); pg.click("[data-salvar]"); ok("valor" in pg.inner_text("#erro"), "valor zero é barrado")
+    pg.fill("#l-valor", "1.500,50"); pg.fill("#l-venc", "2026-12-20"); pg.click("[data-salvar]"); ok("Adubo" in txt(pg) and "1.500,50" in txt(pg), "despesa salva com valor em formato brasileiro")
+    pg.click("[data-novo]"); pg.fill("#l-desc", "x"); pg.fill("#l-valor", "10"); pg.fill("#l-venc", "2026-12-30"); pg.check("#l-pago"); pg.fill("#l-pagoem", "2027-01-05"); pg.click("[data-salvar]"); ok("futuro" in pg.inner_text("#erro"), "pagamento no futuro é barrado")
+    pg.click("[data-cancelar]")
+    lanc(pg, "despesa", '<img src=x onerror="window.__xss=1">', "50", "2026-12-28"); ok(pg.evaluate("window.__xss") is None and "<img" in txt(pg), "XSS escapado na descrição")
+    # parcelamento
+    lanc(pg, "despesa", "Financiamento trator", "100", "2027-01-10", parc="3", cat="Máquinas e equipamentos" if False else None, centro="Máquinas")
+    pg.fill("#busca", "Financiamento"); t = txt(pg); ok("(1/3)" in t and "(3/3)" in t and t.count("33,33") == 2 and "33,34" in t, "100 em 3 parcelas = 33,33 + 33,33 + 33,34"); pg.fill("#busca", "")
+    # receita + baixa
+    lanc(pg, "receita", "Venda de soja", "20000", "2026-12-24", centro="Lavoura", contra="Cooperativa Vale")
+    pg.click("#abas [data-tab=contas]"); t = txt(pg); ok("Atrasadas" in t and "Venda de soja" in t and "Adubo" in t, "Contas mostra atrasadas")
+    ok("Contas (" in pg.inner_text("#abas"), "aba Contas mostra quantas estão atrasadas")
+    pg.click("[data-pagar] >> nth=0"); ok(pg.query_selector("#b-data") is not None, "botão Pagar abre a baixa")
+    pg.fill("#b-data", "2027-02-01"); pg.click("[data-confbaixa]"); ok("futuro" in pg.inner_text("#erro"), "baixa com data futura é barrada")
+    pg.fill("#b-data", "2026-12-26"); pg.select_option("#b-forma", "Pix"); pg.click("[data-confbaixa]"); ok("registrado" in pg.inner_text("#toast"), "baixa confirmada")
+    pg.click("#abas [data-tab=lancamentos]"); pg.select_option("#fs", "pago"); ok(pg.locator("[data-lanc]").count() == 1, "filtro Pagas mostra 1")
+    pg.click("[data-lanc]"); ok("Pix" in txt(pg), "forma de pagamento gravada"); pg.click("[data-desfazer]"); ok("Em aberto" in txt(pg) or "Atrasado" in txt(pg), "desfazer volta a em aberto")
+    # editar
+    pg.click("[data-editar]"); pg.fill("#l-valor", "2000"); pg.click("[data-salvar]"); ok("2.000,00" in txt(pg), "edição altera o valor")
+    # excluir grupo
+    pg.click("[data-voltar]"); pg.select_option("#fs", ""); pg.fill("#busca", "Financiamento"); pg.click("[data-lanc] >> nth=0"); pg.click("[data-delgrupo]")
+    pg.fill("#busca", "Financiamento") if pg.query_selector("#busca") else None; ok("Financiamento" not in txt(pg), "excluir parcelas em aberto")
+    # resultado / saldo
+    pg.click("#abas [data-tab=ajustes]"); pg.click("[data-limpar]"); pg.click("[data-demo]")
+    pg.click("#abas [data-tab=resultado]"); t = txt(pg); ok("532.200,00" in t and "466.600,00" in t and "65.600,00" in t, "safra 2026/27: receita 532.200, despesa 466.600, resultado 65.600")
+    ok("12,3" in t, "margem de 12,3%"); ok("negativo" in t, "fluxo avisa caixa negativo")
+    pg.click("[data-modoper=mes]"); ok("Por centro de custo" in txt(pg), "resultado por mês abre")
+    pg.click("[data-saldo]"); ok("Saldo em caixa atualizado" in pg.inner_text("#toast"), "saldo em caixa atualizado")
+    pg.click("#abas [data-tab=contas]"); ok("Contas (" in pg.inner_text("#abas") and "a pagar" in txt(pg), "demo: contas e alertas")
+    with pg.expect_download() as d: pg.click("#abas [data-tab=ajustes]"); pg.click("[data-csv]")
+    csv = open(d.value.path(), encoding="utf-8-sig").read(); ok(csv.startswith('"Vencimento"') or csv.startswith("Vencimento"), "CSV com cabeçalho"); ok(";" in csv.splitlines()[0], "CSV separado por ;")
+    pg.reload(); pg.wait_for_selector("#app *"); pg.click("#abas [data-tab=lancamentos]"); ok(pg.locator("[data-lanc]").count() > 5, "dados persistem")
+    ctx.close()
+
+    api("/__reset")
+    cd = b.new_context(viewport={"width": 390, "height": 844}); cfg(cd); d = abrir(cd)
+    ok("Entrar" in txt(d) and d.is_hidden("#sync"), "nuvem: abre no login")
+    d.fill("#l-email", "dono@fazenda.com"); d.fill("#l-senha", "senha123"); d.click("[data-entrar]"); d.wait_for_selector("#abas:visible")
+    lanc(d, "despesa", "Diesel", "800", "2026-12-30"); lanc(d, "receita", "Leite", "3000", "2026-12-28", centro="Leite")
+    d.click("#abas [data-tab=resultado]"); d.click("[data-saldo]"); sync_ok(d)
+    dump = api("/__dump"); db = dump["db"]; ok(len(db["lancamentos"]) == 2, "dono: lançamentos no servidor")
+    ok(float(dump["propr"]["saldo_inicial"]) == 10000, "dono: saldo gravado na propriedade")
+    cc = b.new_context(viewport={"width": 390, "height": 844}); cfg(cc); c = abrir(cc)
+    c.fill("#l-email", "campo@fazenda.com"); c.fill("#l-senha", "senha123"); c.click("[data-entrar]"); c.wait_for_selector("#abas:visible"); sync_ok(c)
+    c.click("#abas [data-tab=lancamentos]"); ok("Diesel" not in txt(c) and "Leite" not in txt(c), "campo: não vê lançamentos dos outros")
+    ok(c.query_selector("[data-tipo=receita]") is None if (c.click("[data-novo]") or True) else False, "campo: sem opção de receita"); c.click("[data-cancelar]")
+    ok(c.query_selector("#abas [data-tab=resultado]") is not None, "abas presentes")
+    c.click("#abas [data-tab=resultado]"); ok("Só para dono e gerente" in txt(c), "campo: Resultado bloqueado")
+    c.click("#abas [data-tab=contas]"); ok("Só para dono e gerente" in txt(c), "campo: Contas bloqueado")
+    cc.set_offline(True); lanc(c, "despesa", "Peça do trator", "250", "2026-12-27"); c.wait_for_timeout(1200)
+    ok("a enviar" in c.inner_text("#sync") or "Sem internet" in c.inner_text("#sync"), "campo offline: despesa na fila")
+    cc.set_offline(False); c.click("#sync"); sync_ok(c)
+    ok(any(x["descricao"] == "Peça do trator" for x in api("/__dump")["db"]["lancamentos"].values()), "volta o sinal: despesa enviada")
+    d.click("#abas [data-tab=ajustes]"); d.click("[data-sync]"); sync_ok(d); d.click("#abas [data-tab=lancamentos]"); ok("Peça do trator" in txt(d), "dono recebeu a despesa do campo")
+    api("/__expire?email=campo@fazenda.com"); lanc(c, "despesa", "Graxa", "30", "2026-12-27"); c.click("#sync"); sync_ok(c)
+    ok(any(x["descricao"] == "Graxa" for x in api("/__dump")["db"]["lancamentos"].values()), "token expirado: renovou e enviou")
+    c.evaluate("(()=>{var D=Contas.D();var id='bbbbbbbb-0000-0000-0000-000000000009';D.lancamentos.push({id:id,propriedade_id:D.sess.perfil.propriedade_id,tipo:'receita',descricao:'Fraude',categoria:'Outros',centro:'Geral',valor:99,vencimento:'2026-12-27',pago_em:null,forma:'',contraparte:'',grupo:'',parcela_n:0,parcela_total:0,obs:'',deleted:false,updated_at:''});D.outbox.push({t:'lancamentos',id:id});Contas.salvar()})()")
+    c.click("#sync"); c.wait_for_function("document.querySelector('#sync').textContent.indexOf('Erro')===0", timeout=8000)
+    ok(not any(x["descricao"] == "Fraude" for x in api("/__dump")["db"]["lancamentos"].values()), "servidor nega receita feita por perfil campo")
+    d.click("#abas [data-tab=ajustes]"); d.click("[data-sair]"); ok("Entrar" in txt(d), "sair volta ao login")
+    d.click("[data-local]"); ok("Lance a primeira conta" in txt(d), "modo local a partir do login")
+    b.close()
+for pr in procs: pr.terminate()
+print("\nERROS JS:", errs); print("FALHAS:", falhas)
